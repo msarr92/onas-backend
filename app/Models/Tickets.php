@@ -9,11 +9,13 @@ class Tickets extends Model
 
     protected $fillable = [
         'type', 'categorie', 'statut', 'urgence',
+        'numero_suivi',
         'date_ouverture',
         'num_ticket',
         'sla_ttr',
         'sla_started_at',
         'sla_due_at',
+        'sla_stopped_at',
         'dlgas_id',
         'telephone',
         'source_demande', 'prenom', 'nom', 'email', 'adresse', 'statut_solution',

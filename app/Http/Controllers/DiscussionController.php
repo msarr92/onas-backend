@@ -9,6 +9,8 @@ use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use App\Events\MessageSent;
 use App\Models\Discussions;
 use Throwable;
@@ -20,57 +22,59 @@ class DiscussionController extends Controller
      * Récupérer les messages d'un ticket
      */
     public function index(int $ticketId): JsonResponse
-    {
-        try {
-            $user = auth('api')->user();
+{
+    try {
+        $user = auth('api')->user();
 
-            if (!$user) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Non authentifié'
-                ], 401);
-            }
-
-            $messages = Discussions::with(['utilisateur:id,nom,prenom', 'acceptedBy:id,nom,prenom', 'rejectedBy:id,nom,prenom'])
-                ->where('ticket_id', $ticketId)
-                ->orderBy('created_at', 'asc')
-                ->get()
-                ->map(function ($message) {
-                    return [
-                        'id' => $message->id,
-                        'message' => $message->message,
-                        'type' => $message->type ?? '',
-                        'user_id' => $message->user_id,
-                        'user_nom' => $message->utilisateur ?
-                            $message->utilisateur->prenom . ' ' . $message->utilisateur->nom :
-                            'Système',
-                        'created_at' => $message->created_at,
-                        'accepted_at' => $message->accepted_at,
-                        'accepted_by' => $message->accepted_by,
-                        'accepted_by_name' => $message->acceptedBy ?
-                            $message->acceptedBy->prenom . ' ' . $message->acceptedBy->nom :
-                            null,
-                        'rejected_at' => $message->rejected_at,
-                        'rejected_by' => $message->rejected_by,
-                        'rejected_by_name' => $message->rejectedBy ?
-                            $message->rejectedBy->prenom . ' ' . $message->rejectedBy->nom :
-                            null,
-                        'rejection_reason' => $message->rejection_reason,
-                    ];
-                });
-
-            return response()->json([
-                'success' => true,
-                'data' => $messages
-            ]);
-        } catch (Throwable $e) {
+        if (! $user) {
             return response()->json([
                 'success' => false,
-                'message' => 'Erreur lors de la récupération des messages',
-                'error' => $e->getMessage()
-            ], 500);
+                'message' => 'Utilisateur non authentifié.',
+            ], 401);
         }
+
+        $ticket = Tickets::findOrFail($ticketId);
+
+        // ✅ MÊME RÈGLE D'ACCÈS
+        $profilsAutorises = ['superadmin', 'backoffice'];
+
+        $estProprietaire = $ticket->user_id === $user->id;
+        $estDlgasAssigne = $user->profil === 'dlgas'
+            && (int) $ticket->dlgas_id === (int) $user->id;
+
+        if (
+            ! in_array($user->profil, $profilsAutorises)
+            && ! $estProprietaire
+            && ! $estDlgasAssigne
+        ) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Vous n\'avez pas accès à la discussion de ce ticket.',
+            ], 403);
+        }
+
+        $discussions = Discussions::where('ticket_id', $ticketId)
+            ->with('utilisateur')
+            ->orderBy('created_at', 'asc')
+            ->get();
+
+        return response()->json([
+            'success' => true,
+            'data' => $discussions,
+        ]);
+    } catch (\Illuminate\Database\Eloquent\ModelNotFoundException $e) {
+        return response()->json([
+            'success' => false,
+            'message' => 'Ticket introuvable.',
+        ], 404);
+    } catch (\Throwable $e) {
+        report($e);
+        return response()->json([
+            'success' => false,
+            'message' => 'Erreur lors du chargement des discussions.',
+        ], 500);
     }
+}
 
     /**
      * Envoyer un message
@@ -78,132 +82,78 @@ class DiscussionController extends Controller
     public function envoyerMessage(Request $request): JsonResponse
     {
         try {
-            $validator = Validator::make($request->all(), [
-                'ticket_id' => 'required|exists:tickets,id',
-                'message' => 'required|string|max:1000',
-                'type' => 'nullable|string',
-            ]);
+        $user = auth('api')->user();
 
-            if ($validator->fails()) {
-                return response()->json([
-                    'success' => false,
-                    'errors' => $validator->errors()
-                ], 422);
-            }
-
-            $user = auth('api')->user();
-
-            if (!$user) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Non authentifié'
-                ], 401);
-            }
-
-            DB::beginTransaction();
-
-            // Récupérer le ticket
-            $ticket = Tickets::find($request->ticket_id);
-
-            // Vérifier si c'est un refus de solution
-            $isRefusSolution = false;
-            $motifRefus = null;
-
-            // Détecter un refus de solution dans le message
-            if (
-                str_contains($request->message, 'refuse') ||
-                str_contains($request->message, 'Refuse') ||
-                str_contains($request->message, 'refus') ||
-                str_contains($request->message, 'Refus') ||
-                str_starts_with($request->message, '❌ Je refuse')
-            ) {
-
-                $isRefusSolution = true;
-
-                // Extraire le motif du refus
-                if (preg_match('/Motif\s*:\s*(.+)$/', $request->message, $matches)) {
-                    $motifRefus = trim($matches[1]);
-                } elseif (preg_match('/refuse.*:\s*(.+)$/i', $request->message, $matches)) {
-                    $motifRefus = trim($matches[1]);
-                } else {
-                    $motifRefus = 'Aucun motif spécifié';
-                }
-            }
-
-            // Création du message
-            $discussion = Discussions::create([
-                'ticket_id' => $request->ticket_id,
-                'user_id' => $user->id,
-                'message' => $request->message,
-                'type' => $request->type ?? '',
-                'statut_solution' => $isRefusSolution ? 'refusee' : null
-            ]);
-
-            // Déterminer le statut du ticket
-            if ($isRefusSolution) {
-                // C'est un refus de solution
-                $ticket->statut = 'en_cours';
-                $ticket->statut_solution = 'refusee';
-                $ticket->save();
-            }
-            // Si une solution avait été refusée précédemment
-            elseif ($ticket->statut_solution === 'refusee') {
-                $ticket->statut = 'en_cours';
-                $ticket->save();
-            }
-            // Sinon, passer en résolu
-            else {
-                $ticket->statut = 'resolu';
-                $ticket->save();
-            }
-
-            // Charger la relation utilisateur
-            $discussion->load('utilisateur');
-
-            // Diffusion événement temps réel
-            broadcast(new MessageSent($discussion))->toOthers();
-
-            DB::commit();
-
-            $responseData = [
-                'id' => $discussion->id,
-                'message' => $discussion->message,
-                'type' => $discussion->type,
-                'user_id' => $discussion->user_id,
-                'user_nom' => $discussion->utilisateur ?
-                    $discussion->utilisateur->prenom . ' ' . $discussion->utilisateur->nom :
-                    'Système',
-                'created_at' => $discussion->created_at
-            ];
-
-            // Ajouter des informations supplémentaires en cas de refus
-            if ($isRefusSolution) {
-                $responseData['refus_info'] = [
-                    'motif' => $motifRefus,
-                    'statut_solution' => 'refusee',
-                    'ticket_statut' => $ticket->statut
-                ];
-            }
-
-            return response()->json([
-                'success' => true,
-                'message' => 'Message envoyé avec succès',
-                'data' => $responseData
-            ], 201);
-        } catch (Throwable $e) {
-            DB::rollBack();
-
-            // \Log::error('Erreur envoi message', [
-            //     'error' => $e->getMessage(),
-            //     'trace' => $e->getTraceAsString()
-            // ]);
-
+        if (! $user) {
             return response()->json([
                 'success' => false,
-                'message' => 'Erreur lors de l\'envoi du message',
-                'error' => $e->getMessage()
-            ], 500);
+                'message' => 'Utilisateur non authentifié.',
+            ], 401);
         }
+
+        $validated = $request->validate([
+            'ticket_id' => 'required|exists:tickets,id',
+            'message' => 'required|string|max:5000',
+            'type' => 'nullable|string|in:information,solution,demande_suivi,autre',
+        ]);
+
+        $ticket = Tickets::findOrFail($validated['ticket_id']);
+
+        // MÊME RÈGLE D'ACCÈS
+        $profilsAutorises = ['superadmin', 'backoffice'];
+
+        $estProprietaire = $ticket->user_id === $user->id;
+        $estDlgasAssigne = $user->profil === 'dlgas'
+            && (int) $ticket->dlgas_id === (int) $user->id;
+
+        if (
+            ! in_array($user->profil, $profilsAutorises)
+            && ! $estProprietaire
+            && ! $estDlgasAssigne
+        ) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Vous n\'avez pas le droit de commenter ce ticket.',
+            ], 403);
+        }
+
+        // ✅ Bloquer l'envoi sur un ticket clos
+        if ($ticket->statut === 'clos') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Impossible de commenter un ticket clos.',
+            ], 400);
+        }
+
+        $discussion = Discussions::create([
+            'ticket_id' => $ticket->id,
+            'user_id' => $user->id,
+            'message' => $validated['message'],
+            'type' => $validated['type'] ?? 'information',
+        ]);
+
+        $discussion->load('utilisateur');
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Message envoyé.',
+            'data' => $discussion,
+        ], 201);
+    } catch (ValidationException $e) {
+        throw $e;
+    } catch (ModelNotFoundException $e) {
+        return response()->json([
+            'success' => false,
+            'message' => 'Ticket introuvable.',
+        ], 404);
+    } catch (\Throwable $e) {
+        report($e);
+        return response()->json([
+            'success' => false,
+            'message' => 'Erreur lors de l\'envoi du message.',
+            'error' => $e->getMessage(),
+        ], 500);
+    }
     }
 
 

@@ -248,7 +248,7 @@ class UserController extends Controller
         }
     }
 
-    public function ajouterUtilisateur(Request $request): JsonResponse 
+    public function ajouterUtilisateur(Request $request): JsonResponse
     {
         // ============================================================
         // 1. Validation des données
@@ -460,235 +460,260 @@ class UserController extends Controller
         }
     }
 
-    public function modifierUtilisateur(Request $request, int $id): JsonResponse
-    {
-        try {
 
-            $authUser = auth('api')->user();
+/**
+ * Modifier un utilisateur
+ */
+public function modifierUtilisateur(Request $request, int $id): JsonResponse
+{
+    try {
 
-            if (! $authUser) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Utilisateur non authentifié.',
-                ], 401);
+        // ============================================================
+        // 1. Vérifier l'utilisateur connecté
+        // ============================================================
+
+        $authUser = auth('api')->user();
+
+        if (!$authUser) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Utilisateur non authentifié.',
+            ], 401);
+        }
+
+        // Seul le super administrateur peut modifier les utilisateurs
+        if ($authUser->profil !== 'superadmin') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Accès refusé.',
+            ], 403);
+        }
+
+        // ============================================================
+        // 2. Récupérer l'utilisateur à modifier
+        // ============================================================
+
+        $user = User::with('entites')->find($id);
+
+        if (!$user) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Utilisateur non trouvé.',
+            ], 404);
+        }
+
+        // ============================================================
+        // 3. Validation des données
+        // ============================================================
+
+        $validator = Validator::make($request->all(), [
+
+            'nom' => 'sometimes|required|string|max:255',
+
+            'prenom' => 'sometimes|required|string|max:255',
+
+            'telephone' => 'sometimes|nullable|string|max:20',
+
+            'username' => [
+                'sometimes',
+                'required',
+                'string',
+                Rule::unique('users', 'username')->ignore($user->id),
+            ],
+
+            'profil' => [
+                'sometimes',
+                'required',
+                Rule::in([
+                    'superadmin',
+                    'selfservice',
+                    'backoffice',
+                    'consultation',
+                    'dlgas',
+                    'admin_selfservice',
+                    'admin_backoffice',
+                    'admin_dlgas',
+                ]),
+            ],
+
+            // Un utilisateur peut avoir plusieurs entités
+            'entites' => 'sometimes|array',
+
+            'entites.*' => [
+                'integer',
+                'distinct',
+                'exists:entites,id',
+            ],
+
+            'statut' => 'sometimes|required|in:actif,inactif',
+
+            'password' => 'sometimes|nullable|string|min:6|confirmed',
+
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Données invalides.',
+                'errors' => $validator->errors(),
+            ], 422);
+        }
+
+        $data = $validator->validated();
+
+        // ============================================================
+        // 4. Déterminer le profil final
+        // ============================================================
+
+        $profilFinal = $data['profil'] ?? $user->profil;
+
+        // ============================================================
+        // 5. Vérifier les entités associées
+        // ============================================================
+
+        if (array_key_exists('entites', $data)) {
+
+            // Les entités envoyées remplacent les anciennes
+            $entitesFinales = $data['entites'];
+
+        } else {
+
+            // Si aucune entité n'est envoyée,
+            // conserver les entités déjà associées
+            $entitesFinales = $user->entites()
+                ->pluck('entites.id')
+                ->toArray();
+        }
+
+        // Tous les profils sauf superadmin doivent avoir
+        // au moins une entité
+        if (
+            $profilFinal !== 'superadmin'
+            && empty($entitesFinales)
+        ) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Une entité au moins est obligatoire pour ce profil.',
+            ], 422);
+        }
+
+        // ============================================================
+        // 6. Mise à jour dans une transaction
+        // ============================================================
+
+        DB::transaction(function () use (
+            $user,
+            $data,
+            $profilFinal,
+            $entitesFinales
+        ) {
+
+            // Informations personnelles
+            if (array_key_exists('nom', $data)) {
+                $user->nom = $data['nom'];
             }
 
-            // Seuls les administrateurs peuvent modifier
-            if (! in_array($authUser->profil, [
-                'superadmin',
-                // 'admin_selfservice',
-                // 'admin_backoffice',
-                // 'admin_dlgas'
-            ])) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Accès refusé.',
-                ], 403);
+            if (array_key_exists('prenom', $data)) {
+                $user->prenom = $data['prenom'];
             }
 
-            $user = User::find($id);
-
-            if (! $user) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Utilisateur non trouvé.',
-                ], 404);
+            if (array_key_exists('username', $data)) {
+                $user->username = $data['username'];
             }
 
-            $validator = Validator::make($request->all(), [
-
-                'nom' => 'sometimes|required|string|max:255',
-
-                'prenom' => 'sometimes|required|string|max:255',
-
-                'telephone' => 'sometimes|nullable|string|max:20',
-
-                'username' => [
-                    'sometimes',
-                    'required',
-                    'string',
-                    Rule::unique('users', 'username')->ignore($user->id),
-                ],
-
-                'profil' => [
-                    'sometimes',
-                    'required',
-                    Rule::in([
-                        'superadmin',
-                        'selfservice',
-                        'backoffice',
-                        'consultation',
-                        'dlgas',
-                        'admin_selfservice',
-                        'admin_backoffice',
-                        'admin_dlgas',
-                    ]),
-                ],
-
-                // tableau des entités
-                'entites' => 'nullable|array',
-
-                'entites.*' => 'exists:entites,id',
-
-                'statut' => 'sometimes|required|in:actif,inactif',
-
-                'password' => 'nullable|string|min:6|confirmed',
-
-            ]);
-
-            if ($validator->fails()) {
-                return response()->json([
-                    'success' => false,
-                    'errors' => $validator->errors(),
-                ], 422);
+            if (array_key_exists('telephone', $data)) {
+                $user->telephone = $data['telephone'];
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Vérification SuperAdmin
-            |--------------------------------------------------------------------------
-            */
-
-            $profil = $request->profil ?? $user->profil;
-
-            if ($profil !== 'superadmin') {
-
-                if (
-                    ! $request->has('entites') &&
-                    empty($user->entite_id)
-                ) {
-
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'Une entité est obligatoire pour ce profil.',
-                    ], 422);
-                }
-
-                if (
-                    $request->has('entites') &&
-                    count($request->entites) == 0
-                ) {
-
-                    return response()->json([
-                        'success' => false,
-                        'message' => 'Une entité est obligatoire pour ce profil.',
-                    ], 422);
-                }
+            if (array_key_exists('profil', $data)) {
+                $user->profil = $profilFinal;
             }
 
-            /*
-            |--------------------------------------------------------------------------
-            | Mise à jour
-            |--------------------------------------------------------------------------
-            */
-
-            if ($request->filled('nom')) {
-                $user->nom = $request->nom;
+            if (array_key_exists('statut', $data)) {
+                $user->statut = $data['statut'];
             }
 
-            if ($request->filled('prenom')) {
-                $user->prenom = $request->prenom;
+            // Mot de passe
+            if (!empty($data['password'])) {
+                $user->password = Hash::make($data['password']);
             }
 
-            if ($request->filled('username')) {
-                $user->username = $request->username;
+            // ========================================================
+            // Synchronisation des entités
+            // ========================================================
+
+            if (array_key_exists('entites', $data)) {
+
+                // Ajouter, supprimer ou remplacer les associations
+                $user->entites()->sync($entitesFinales);
+
             }
 
-            if ($request->has('telephone')) {
-                $user->telephone = $request->telephone;
-            }
+            // Maintenir la compatibilité avec entite_id
+            if (!empty($entitesFinales)) {
 
-            if ($request->filled('profil')) {
-                $user->profil = $request->profil;
-            }
-
-            if ($request->filled('statut')) {
-                $user->statut = $request->statut;
-            }
-
-            if ($request->filled('password')) {
-                $user->password = Hash::make($request->password);
-            }
-
-            /*
-            |--------------------------------------------------------------------------
-            | Gestion des entités
-            |--------------------------------------------------------------------------
-            */
-
-            if ($request->has('entites')) {
-
-                if ($profil == 'superadmin') {
-
-                    // un superadmin peut ne pas avoir d'entité
-                    if (count($request->entites) > 0) {
-
-                        $user->entite_id = $request->entites[0];
-
-                        $user->save();
-
-                        $user->entites()->sync($request->entites);
-
-                    } else {
-
-                        $user->entite_id = null;
-
-                        $user->save();
-
-                        $user->entites()->detach();
-                    }
-
-                } else {
-
-                    $user->entite_id = $request->entites[0];
-
-                    $user->save();
-
-                    $user->entites()->sync($request->entites);
-                }
+                $user->entite_id = $entitesFinales[0];
 
             } else {
 
-                $user->save();
+                // Autorisé uniquement pour superadmin
+                $user->entite_id = null;
             }
 
-            $user->load('entites');
+            $user->save();
+        });
 
-            return response()->json([
-                'success' => true,
-                'message' => 'Utilisateur modifié avec succès.',
-                'data' => [
-                    'id' => $user->id,
-                    'nom' => $user->nom,
-                    'prenom' => $user->prenom,
-                    'username' => $user->username,
-                    'email' => $user->email,
-                    'telephone' => $user->telephone,
-                    'profil' => $user->profil,
-                    'statut' => $user->statut,
-                    'entite_id' => $user->entite_id,
-                    'entites' => $user->entites->map(function ($entite) {
-                        return [
-                            'id' => $entite->id,
-                            'nom' => $entite->nom,
-                        ];
-                    }),
-                    'updated_at' => $user->updated_at,
-                ],
-            ]);
+        // ============================================================
+        // 7. Recharger les données
+        // ============================================================
 
-        } catch (\Throwable $e) {
+        $user->refresh();
+        $user->load('entites');
 
-            return response()->json([
-                'success' => false,
-                'message' => 'Erreur lors de la modification.',
-                'error' => $e->getMessage(),
-                'file' => $e->getFile(),
-                'line' => $e->getLine(),
-            ], 500);
+        // ============================================================
+        // 8. Réponse
+        // ============================================================
 
-        }
+        return response()->json([
+            'success' => true,
+            'message' => 'Utilisateur modifié avec succès.',
+
+            'data' => [
+                'id' => $user->id,
+                'nom' => $user->nom,
+                'prenom' => $user->prenom,
+                'username' => $user->username,
+                'email' => $user->email,
+                'telephone' => $user->telephone,
+                'profil' => $user->profil,
+                'statut' => $user->statut,
+
+                'entite_id' => $user->entite_id,
+
+                // Toutes les entités associées
+                'entites' => $user->entites->map(function ($entite) {
+                    return [
+                        'id' => $entite->id,
+                        'nom' => $entite->nom,
+                    ];
+                })->values(),
+
+                'updated_at' => $user->updated_at,
+            ],
+        ], 200);
+
+    } catch (\Throwable $e) {
+
+        report($e);
+
+        return response()->json([
+            'success' => false,
+            'message' => 'Erreur lors de la modification de l\'utilisateur.',
+            'error' => $e->getMessage(),
+        ], 500);
     }
+}
+
 
     public function activerUtilisateur(int $id): JsonResponse
     {
